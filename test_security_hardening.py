@@ -103,6 +103,22 @@ class TestBio001WithKey(_Base):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].rule_id, "BIO-001")
 
+    def test_stripping_chain_fields_does_not_hide_an_edit(self):
+        self.session()
+        stripped = self.entries()
+        for e in stripped:
+            if e.get("params"):
+                e["params"]["arguments"]["path"] = "/data/other.txt"
+            e.pop("hmac", None)
+            e.pop("prev_hmac", None)
+        found = mcp_detect.bio_001_hmac_chain_integrity(stripped, hmac_key=KEY)
+        self.assertEqual(len(found), 1)
+        for bad in ("", None, 5):
+            partial = self.entries()
+            partial[2]["hmac"] = bad
+            self.assertEqual(len(mcp_detect.bio_001_hmac_chain_integrity(
+                partial, hmac_key=KEY)), 1)
+
     def test_clean_log_with_key_has_no_finding(self):
         self.session()
         self.assertEqual(
@@ -206,16 +222,20 @@ class TestSensitivity(_Base):
 
     def test_server_command_respects_mode(self):
         cmd = ["server", "--api-key", "s3cr3tvalue", "--dir", "./data",
-               "postgres://user:dbpass@host/db", "TOKEN=abc123xyz"]
+               "postgres://user:dbpass@host/db", "TOKEN=abc123xyz",
+               "https://ghtokenonly@github.com/o/r.git",
+               "postgres://user:p@ss/w:rd@host2/db"]
         self.assertEqual(mcp_tap.process_command(cmd, "full"), cmd)
         red = json.dumps(mcp_tap.process_command(cmd, "redact"))
-        for leaked in ("s3cr3tvalue", "dbpass", "abc123xyz"):
+        for leaked in ("s3cr3tvalue", "dbpass", "abc123xyz", "ghtokenonly",
+                       "p@ss", "w:rd"):
             self.assertNotIn(leaked, red)
-        self.assertIn("./data", red)
+        for kept in ("./data", "github.com/o/r.git", "host2/db"):
+            self.assertIn(kept, red)
         for mode in ("hash", "metadata"):
             self.assertEqual(
                 mcp_tap.process_command(cmd, mode),
-                {"executable": "server", "arg_count": 6, "_redacted": True})
+                {"executable": "server", "arg_count": 8, "_redacted": True})
 
 
 class TestNonObjectJson(_Base):

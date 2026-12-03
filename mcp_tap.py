@@ -489,8 +489,12 @@ def process_command(cmd: list, mode: str):
                 redact_next = True
                 out.append(arg)
                 continue
-            # URL userinfo: scheme://user:pass@host
-            arg = re.sub(r"(://[^/\s:@]+:)[^@\s/]+@", r"\1[REDACTED]@", arg)
+            # URL userinfo: scheme://user:pass@host, scheme://token@host.
+            # Replace everything up to the LAST '@' so passwords holding
+            # ':', '/' or '@' and token-only forms are covered. This can
+            # over-redact a URL whose path contains '@'; that is the safe
+            # direction to be wrong in.
+            arg = re.sub(r"(://)\S*@", r"\1[REDACTED]@", arg)
             out.append(_redact_str(arg))
         return out
     # hash / metadata: executable name and argument count only.

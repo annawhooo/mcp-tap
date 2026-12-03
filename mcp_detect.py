@@ -309,9 +309,25 @@ def bio_001_hmac_chain_integrity(entries: list[dict],
     """
     findings = []
     if hmac_key is not None:
-        for current in entries:
-            if "hmac" not in current:
-                continue  # adapter-produced entries carry no chain
+        # Keyed mode is strict: supplying a key asserts this is an mcp-tap
+        # log, so every record must carry both chain fields. Skipping
+        # records that lack them would let an edit hide by deleting the
+        # fields. (Keyless mode below stays lenient so adapter-produced
+        # logs, which carry no chain, behave as before.)
+        for i, current in enumerate(entries):
+            h, p = current.get("hmac"), current.get("prev_hmac")
+            if not (isinstance(h, str) and h and isinstance(p, str) and p):
+                findings.append(Finding(
+                    rule_id="BIO-001",
+                    rule_set="bio-derived",
+                    severity="CRITICAL",
+                    description=f"Record {i} (sequence "
+                                f"{current.get('sequence')}) is missing its "
+                                f"hmac or prev_hmac field.",
+                    evidence=[current],
+                    scenario="#1 Telemetry Suppression",
+                ))
+                return findings
             canonical = dict(current)
             canonical["hmac"] = ""
             data = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
