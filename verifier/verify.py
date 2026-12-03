@@ -86,6 +86,30 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Env var name for --key-source env")
     parser.add_argument("--key-file", help="File path for --key-source file")
 
+    # Tail checks. The chain cannot show records removed from the END of
+    # a log; these compare against a reference held outside the log.
+    parser.add_argument(
+        "--expect-last-hmac",
+        metavar="HEX",
+        help="Fail unless the final record's hmac equals HEX. Take the "
+             "value from 'Last HMAC' in an earlier verification of the "
+             "same, since-unchanged log.",
+    )
+    parser.add_argument(
+        "--expect-records",
+        type=int,
+        metavar="N",
+        help="Fail if fewer than N records are present (N from an earlier "
+             "verification; logs only grow).",
+    )
+    parser.add_argument(
+        "--require-closed-tail",
+        action="store_true",
+        help="Fail unless the final record is mcp-tap's clean-shutdown "
+             "record (server_stopped). Without this flag an unclosed tail "
+             "is reported as a warning only.",
+    )
+
     # Output options
     parser.add_argument(
         "--output-json",
@@ -233,6 +257,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         # not 1 (chain break), since we never got to verify.
         print(f"verifier: error while reading records: {e}", file=sys.stderr)
         return 2
+
+    chain.apply_tail_checks(
+        result,
+        expect_last_hmac=args.expect_last_hmac,
+        expect_records=args.expect_records,
+        require_closed_tail=args.require_closed_tail,
+    )
 
     # Build verification metadata used for stdout, JSON sidecar, and bundle
     invocation_args = sys.argv[1:] if argv is None else list(argv)

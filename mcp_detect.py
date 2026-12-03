@@ -16,6 +16,8 @@ Usage:
 """
 
 import argparse
+import hashlib
+import hmac as hmac_mod
 import json
 import re
 import sys
@@ -289,15 +291,45 @@ DEFAULT_HONEYTOKENS = [
     "database_dump_prod.sql",
 ]
 
-def bio_001_hmac_chain_integrity(entries: list[dict]) -> list[Finding]:
+def bio_001_hmac_chain_integrity(entries: list[dict],
+                                 hmac_key: bytes = None) -> list[Finding]:
     """
     BIO-001: Audit log integrity verification.
     Principle: #1 (Default suspicion). Scenario: #1 (Telemetry Suppression).
 
     Check HMAC chain continuity. Any break indicates tampering or data loss.
     This is a Criterion #1 (Structural Mutation) rule.
+
+    Without `hmac_key` this checks LINKAGE only (each prev_hmac equals the
+    previous record's hmac). Linkage alone does not detect edited record
+    content: an edit that leaves the hmac fields untouched still links.
+    With `hmac_key`, every record's HMAC is also recomputed with mcp-tap's
+    canonicalization, which does detect content edits. Neither mode can
+    detect records removed from the end of the log; see verifier/README.md.
     """
     findings = []
+    if hmac_key is not None:
+        for current in entries:
+            if "hmac" not in current:
+                continue  # adapter-produced entries carry no chain
+            canonical = dict(current)
+            canonical["hmac"] = ""
+            data = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+            expected = hmac_mod.new(hmac_key, data.encode("utf-8"),
+                                    hashlib.sha256).hexdigest()
+            if not hmac_mod.compare_digest(str(current.get("hmac")), expected):
+                findings.append(Finding(
+                    rule_id="BIO-001",
+                    rule_set="bio-derived",
+                    severity="CRITICAL",
+                    description=f"HMAC mismatch at sequence "
+                                f"{current.get('sequence')}: record content "
+                                f"does not match its hmac (content edited, "
+                                f"or wrong key).",
+                    evidence=[current],
+                    scenario="#1 Telemetry Suppression",
+                ))
+                return findings  # one finding is enough
     for i in range(1, len(entries)):
         current = entries[i]
         previous = entries[i - 1]
@@ -983,7 +1015,8 @@ BIO_DERIVED_RULES = [
 
 def run_rules(entries: list[dict], rule_set: str,
               honeytokens: list[str] = None,
-              baseline_entries: list[dict] = None) -> list[Finding]:
+              baseline_entries: list[dict] = None,
+              hmac_key: bytes = None) -> list[Finding]:
     """Run the specified rule set against the log entries."""
     messages = filter_messages(entries)
     findings = []
@@ -994,7 +1027,7 @@ def run_rules(entries: list[dict], rule_set: str,
 
     if rule_set in ("bio-derived", "all"):
         # BIO-001 needs all entries (checks HMAC chain)
-        findings.extend(bio_001_hmac_chain_integrity(entries))
+        findings.extend(bio_001_hmac_chain_integrity(entries, hmac_key=hmac_key))
         # BIO-004a uses custom honeytokens if provided
         findings.extend(bio_004a_access(messages, honeytokens=honeytokens))
         # BIO-003 uses baseline if provided
@@ -1045,7 +1078,50 @@ def main():
              "of the naive first-half/second-half split.",
     )
 
+    parser.add_argument(
+        "--hmac-key-env",
+        default=None,
+        metavar="VAR",
+        help="Name of an environment variable holding the hex HMAC key "
+             "(e.g. MCP_TAP_HMAC_KEY). When given, BIO-001 recomputes every "
+             "record's HMAC and so detects edited content. Without a key "
+             "BIO-001 checks chain linkage only, which does NOT detect "
+             "content edits.",
+    )
+    parser.add_argument(
+        "--hmac-key-file",
+        default=None,
+        metavar="PATH",
+        help="File holding the hex HMAC key. Same effect as --hmac-key-env.",
+    )
+
     args = parser.parse_args()
+
+    hmac_key = None
+    if args.hmac_key_env and args.hmac_key_file:
+        parser.error("use only one of --hmac-key-env / --hmac-key-file")
+    if args.hmac_key_env or args.hmac_key_file:
+        import os
+        if args.hmac_key_env:
+            key_text = os.environ.get(args.hmac_key_env, "")
+            where = f"environment variable {args.hmac_key_env}"
+        else:
+            with open(args.hmac_key_file, "r") as f:
+                key_text = f.read()
+            where = args.hmac_key_file
+        try:
+            hmac_key = bytes.fromhex(key_text.strip())
+        except ValueError:
+            hmac_key = b""
+        if len(hmac_key) < 16:
+            print(f"mcp-detect: no valid hex HMAC key (>= 16 bytes) in {where}.",
+                  file=sys.stderr)
+            sys.exit(2)
+    elif args.rules in ("bio-derived", "all"):
+        print("mcp-detect: note: no HMAC key given; BIO-001 checks chain "
+              "linkage only and will not detect edited record content. "
+              "Pass --hmac-key-env or --hmac-key-file, or use "
+              "python -m verifier.verify.", file=sys.stderr)
 
     entries = read_jsonl(args.log)
     if not entries:
@@ -1065,7 +1141,8 @@ def main():
 
     findings = run_rules(entries, args.rules,
                          honeytokens=honeytokens,
-                         baseline_entries=baseline_entries)
+                         baseline_entries=baseline_entries,
+                         hmac_key=hmac_key)
 
     if args.format == "json":
         output = {

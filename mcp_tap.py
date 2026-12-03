@@ -156,6 +156,11 @@ HMAC_KEY_BYTES = 32  # 256 bits, matches SHA-256 block size
 # detection rules can flag repeated overflows as their own signal.
 MAX_RELAY_BUFFER_BYTES = 16 * 1024 * 1024  # 16 MB
 
+# Upper bound on a single read from a relay stream. Lines longer than
+# this arrive in pieces and are reassembled in the relay buffer, which
+# is what MAX_RELAY_BUFFER_BYTES then bounds.
+READ_CHUNK_BYTES = 64 * 1024
+
 
 def _load_key_file(key_path: Path) -> bytes:
     """Read and validate a hex-encoded key file. Raises SystemExit on invalid content."""
@@ -312,13 +317,30 @@ def get_hmac_key(production_mode: bool = False,
         return _load_key_file(key_path)
 
     new_key = os.urandom(HMAC_KEY_BYTES)
-    key_path.write_text(new_key.hex())
-    # Restrict permissions on Unix; best-effort on Windows.
-    try:
-        key_path.chmod(0o600)
-    except OSError:
-        pass
+    # Create with mode 0600 atomically (O_EXCL: never write through an
+    # existing file or symlink) so the key is never briefly readable by
+    # others under a loose umask. On Windows the mode is ignored and ACL
+    # inheritance from the profile directory applies.
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(new_key.hex())
     return new_key
+
+
+# Environment variables that must never reach the wrapped server. The
+# server is the audited party: if it can read the HMAC key it can forge
+# a chain that verifies.
+_ENV_SCRUB = ("MCP_TAP_HMAC_KEY",)
+
+
+def _child_env() -> dict:
+    """Environment for the wrapped server, with mcp-tap secrets removed."""
+    env = dict(os.environ)
+    for name in _ENV_SCRUB:
+        # Windows env names are case-insensitive; match accordingly.
+        for k in [k for k in env if k.upper() == name]:
+            del env[k]
+    return env
 
 
 def compute_hmac(data: str, key: bytes) -> str:
@@ -338,7 +360,8 @@ def compute_hmac(data: str, key: bytes) -> str:
 # Keys whose *value* should always be replaced wholesale, regardless
 # of the value's content. Matched case-insensitively against the key name.
 SENSITIVE_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|api[_-]?key|auth|credential|bearer)",
+    r"(password|passwd|passphrase|secret|token|api[_-]?key|auth|credential"
+    r"|bearer|private[_-]?key|(?<![a-z])pass(?![a-z])|(?<![a-z])pwd(?![a-z]))",
     re.IGNORECASE,
 )
 
@@ -346,10 +369,25 @@ SENSITIVE_KEY_RE = re.compile(
 # Replacements include the literal [REDACTED] marker so downstream
 # readers can distinguish redacted from original content.
 VALUE_PATTERNS = [
+    # PEM private key blocks (multiline)
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
+                r"(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+     "[REDACTED]"),
     (re.compile(r"Bearer\s+\S+", re.IGNORECASE), "Bearer [REDACTED]"),
+    # "name: value" / "name=value" where the name looks like a secret
+    # (header lines, env-file lines, CLI --flag=value). Keeps the name.
+    (re.compile(r"((?:password|passwd|passphrase|secret|token|api[_-]?key"
+                r"|authorization|credential|private[_-]?key)[\w-]*"
+                r"[\"']?\s*[:=]\s*)(?!Bearer\s)[^\s,;&]+", re.IGNORECASE),
+     r"\1[REDACTED]"),
     (re.compile(r"sk-[a-zA-Z0-9_-]{20,}"), "[REDACTED]"),
-    (re.compile(r"ghp_[a-zA-Z0-9]{30,}"), "[REDACTED]"),  # GitHub PATs
+    (re.compile(r"gh[pousr]_[a-zA-Z0-9]{30,}"), "[REDACTED]"),  # GitHub tokens
+    (re.compile(r"github_pat_[a-zA-Z0-9_]{30,}"), "[REDACTED]"),
     (re.compile(r"xox[baprs]-[a-zA-Z0-9-]{10,}"), "[REDACTED]"),  # Slack tokens
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),  # AWS key IDs
+    # JWTs: three base64url segments, first two start with eyJ ('{"')
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
+     "[REDACTED]"),
 ]
 
 
@@ -384,8 +422,80 @@ def _redact_value(s: str, key) -> str:
     return _redact_str(s)
 
 
+def _redact_tree(obj, key=None):
+    """
+    Redact-mode walk. Unlike _walk, a sensitive key name replaces its
+    ENTIRE value, whatever the type: a nested object ({"auth": {"user":
+    ..., "pass": ...}}), a list, or a non-string scalar (a numeric PIN).
+    None/bool are left alone since they carry no secret content.
+    """
+    if key is not None and SENSITIVE_KEY_RE.search(str(key)):
+        if obj is None or isinstance(obj, bool):
+            return obj
+        return "[REDACTED]"
+    if isinstance(obj, dict):
+        return {k: _redact_tree(v, key=k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_tree(v, key=key) for v in obj]
+    if isinstance(obj, str):
+        return _redact_str(obj)
+    return obj
+
+
 def _hash_value(s: str, key) -> str:
     return _hash_str(s)
+
+
+def process_raw_text(text: str, mode: str) -> dict:
+    """
+    Apply the sensitivity mode to free text that is not a params tree
+    (non-JSON lines on the wire). Returns the fields to merge into the
+    log entry. Without this, raw lines bypassed the mode entirely.
+    """
+    if mode == "full":
+        return {"raw": text}
+    if mode == "redact":
+        return {"raw": _redact_str(text)}
+    if mode == "hash":
+        return {"raw": _hash_str(text), "raw_length": len(text)}
+    return {"raw": None, "raw_length": len(text), "_redacted": True}
+
+
+# CLI flags whose FOLLOWING argument is a secret (--api-key VALUE).
+_SENSITIVE_FLAG_RE = re.compile(
+    r"^-{1,2}[\w-]*(password|passwd|passphrase|secret|token|api[_-]?key"
+    r"|auth|credential|private[_-]?key)[\w-]*$",
+    re.IGNORECASE,
+)
+
+
+def process_command(cmd: list, mode: str):
+    """
+    Apply the sensitivity mode to the wrapped server's command line
+    before it is written to the log. Server commands routinely carry
+    credentials (--api-key X, TOKEN=X, URLs with embedded passwords).
+    """
+    if mode == "full":
+        return cmd
+    if mode == "redact":
+        out = []
+        redact_next = False
+        for arg in cmd:
+            if redact_next:
+                out.append("[REDACTED]")
+                redact_next = False
+                continue
+            if _SENSITIVE_FLAG_RE.match(arg.strip("\"'")):
+                redact_next = True
+                out.append(arg)
+                continue
+            # URL userinfo: scheme://user:pass@host
+            arg = re.sub(r"(://[^/\s:@]+:)[^@\s/]+@", r"\1[REDACTED]@", arg)
+            out.append(_redact_str(arg))
+        return out
+    # hash / metadata: executable name and argument count only.
+    return {"executable": cmd[0] if cmd else None, "arg_count": max(len(cmd) - 1, 0),
+            "_redacted": True}
 
 
 def process_params(params, mode: str):
@@ -398,7 +508,7 @@ def process_params(params, mode: str):
             "_keys": list(params.keys()) if isinstance(params, dict) else None,
         }
     if mode == "redact":
-        return _walk(params, _redact_value)
+        return _redact_tree(params)
     if mode == "hash":
         return _walk(params, _hash_value)
     return params
@@ -457,6 +567,50 @@ def classify_message(msg: dict) -> ClassifiedMessage:
 # Audit Logger
 # ---------------------------------------------------------------------------
 
+def _read_tail_hmac(log_path: Path):
+    """
+    Return (status, hmac) for the last record of an existing log.
+
+    status is "new" (no file / empty file), "resumed" (last record parsed
+    and carries an hmac) or "unreadable_tail" (file has content but its
+    last line is not a complete record, e.g. a torn write after a crash).
+
+    Used to continue the chain across restarts. Before this, every start
+    wrote a fresh "genesis" link into the same file, so any log that had
+    been restarted failed verification, and whole earlier sessions could
+    be cut out without breaking anything.
+    """
+    try:
+        size = log_path.stat().st_size
+    except OSError:
+        return "new", None
+    if size == 0:
+        return "new", None
+    try:
+        with open(log_path, "rb") as f:
+            block = 64 * 1024
+            data = b""
+            pos = size
+            while pos > 0:
+                step = min(block, pos)
+                pos -= step
+                f.seek(pos)
+                data = f.read(step) + data
+                # Need one newline before the last non-empty line.
+                if b"\n" in data.rstrip(b"\r\n"):
+                    break
+        if not data.strip():
+            return "new", None
+        last = data.rstrip(b"\r\n").rsplit(b"\n", 1)[-1]
+        entry = json.loads(last.decode("utf-8"))
+        tail = entry.get("hmac") if isinstance(entry, dict) else None
+        if isinstance(tail, str) and tail:
+            return "resumed", tail
+    except (OSError, ValueError):
+        pass
+    return "unreadable_tail", None
+
+
 class AuditLogger:
     """Tamper-evident JSONL audit logger with HMAC chain."""
 
@@ -487,6 +641,16 @@ class AuditLogger:
         # Exits if another mcp-tap is already writing this file.
         self._lock_file = _acquire_log_lock(self.log_path)
 
+        # Continue the chain from an existing log's last record, so one
+        # file holds one chain across restarts. The session-start entry
+        # below still has event "genesis"; only its prev_hmac differs.
+        # An unreadable tail deliberately starts from the "genesis"
+        # sentinel: the verifier then reports a break at that point,
+        # which is the right outcome for a torn or tampered tail.
+        chain_start, tail_hmac = _read_tail_hmac(self.log_path)
+        if tail_hmac is not None:
+            self.prev_hmac = tail_hmac
+
         # Open persistent file handle (avoids per-write open/close overhead).
         # Atomic create-with-mode 0600 so the file is never world-readable,
         # even briefly, on multi-user hosts. POSIX honors the mode argument;
@@ -508,6 +672,7 @@ class AuditLogger:
             "version": "mcp-tap-0.1.0",
             "session_id": self.session_id,
             "sensitivity_mode": self.sensitivity,
+            "chain_start": chain_start,
             "hmac": "",
             "prev_hmac": "",
         })
@@ -531,6 +696,26 @@ class AuditLogger:
             self._write_raw(direction, raw_line)
             return
 
+        # JSON-RPC batch (array): log each member as its own entry.
+        # Any other non-object JSON (bare number, string, null, empty
+        # array) is not a JSON-RPC message; log it as raw. Previously
+        # these raised AttributeError in classify_message, which killed
+        # the relay thread and dropped the session.
+        if isinstance(msg, list) and msg:
+            for item in msg:
+                if isinstance(item, dict):
+                    self._log_parsed(direction, item)
+                else:
+                    self._write_raw(direction, json.dumps(item))
+            return
+        if not isinstance(msg, dict):
+            self._write_raw(direction, raw_line)
+            return
+
+        self._log_parsed(direction, msg)
+
+    def _log_parsed(self, direction: str, msg: dict):
+        """Write an audit entry for one parsed JSON-RPC message object."""
         cm = classify_message(msg)
         now = time.time()
         now_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
@@ -605,10 +790,12 @@ class AuditLogger:
             "message_id": None,
             "message_type": "raw",
             "latency_ms": None,
-            "raw": raw_line.strip()[:1000],  # truncate for safety
             "hmac": "",
             "prev_hmac": "",
         }
+        # Truncate for safety, then apply the sensitivity mode. Raw lines
+        # are arbitrary text and can carry secrets like any params tree.
+        entry.update(process_raw_text(raw_line.strip()[:1000], self.sensitivity))
         self._write_entry(entry)
 
     def log_lifecycle(self, event: str, details: dict | None = None):
@@ -651,15 +838,26 @@ def relay_stream(
     so the server knows input is done and can flush responses.
     """
     buffer = b""
+    # True while skipping the remainder of a line that overflowed the cap.
+    discarding = False
 
     try:
         while not shutdown_event.is_set():
-            chunk = source.readline()
+            # Bounded read. An unbounded readline() would pull an entire
+            # newline-free stream into memory before the cap below could
+            # ever be checked.
+            chunk = source.readline(READ_CHUNK_BYTES)
             if not chunk:
                 # EOF: if there's leftover buffer, try to process it
                 if buffer.strip():
                     _try_log_and_forward(buffer, dest, logger, direction)
                 break
+
+            if discarding:
+                # Still inside the oversized line; drop until its newline.
+                if chunk.endswith(b"\n"):
+                    discarding = False
+                continue
 
             buffer += chunk
 
@@ -676,7 +874,14 @@ def relay_stream(
                     "cap": MAX_RELAY_BUFFER_BYTES,
                 })
                 buffer = b""
+                discarding = not chunk.endswith(b"\n")
                 # Skip parsing this round; resume reading on next iteration.
+                continue
+
+            # A chunk without a trailing newline is a partial line (bounded
+            # read hit its limit). Keep accumulating; parsing every partial
+            # chunk of a large message would be quadratic.
+            if not chunk.endswith(b"\n"):
                 continue
 
             # Try to parse complete JSON objects from the buffer.
@@ -1002,7 +1207,9 @@ def main():
 
     # Parse and spawn the server
     server_cmd = parse_server_command(args.server)
-    logger.log_lifecycle("server_start", {"command": server_cmd})
+    logger.log_lifecycle("server_start", {
+        "command": process_command(server_cmd, args.sensitivity),
+    })
 
     try:
         proc = subprocess.Popen(
@@ -1010,6 +1217,8 @@ def main():
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            # Never hand the HMAC key to the process being audited.
+            env=_child_env(),
             # On Windows, commands like npx/node are .cmd wrappers that
             # require shell=True to resolve. The command comes from the
             # user's own --server argument, so no injection risk.

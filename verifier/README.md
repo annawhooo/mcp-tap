@@ -129,6 +129,19 @@ The verifier categorizes failures so you can triage:
 | `missing_hmac_field` | Record lacks the `hmac` field. Possibly a malformed or partial write, or wrong file format. |
 | `missing_prev_hmac_field` | Record lacks `prev_hmac` field. Same possibilities as above. |
 | `malformed_record` | Line could not be parsed as JSON. Possibly truncation, encoding corruption, or non-JSONL content in the prefix. |
+| `empty_stream` | The source held no records. An emptied or missing log is reported as FAIL, not PASS. |
+| `tail_anchor_mismatch` | The final hmac or the record count does not match the value passed with `--expect-last-hmac` / `--expect-records`. Records were removed from the end, or the wrong source was read. |
+| `unclosed_tail` | Only with `--require-closed-tail`: the final record is not mcp-tap's `server_stopped` record. |
+
+## Tail truncation
+
+The chain detects edits, insertions and deletions in the middle of a log. It cannot detect records removed from the end: what remains is a shorter chain that still verifies. Three things help:
+
+- The summary prints `Tail: closed` only when the final record is a clean shutdown. `NOT CLOSED` means the wrapper was killed or the tail is gone. `--require-closed-tail` turns that into a FAIL.
+- `--expect-last-hmac HEX` and `--expect-records N` compare against values from an earlier verification (`Last HMAC` and `Records verified`). Store those outside the agent's reach. A log that has legitimately grown since will not match `--expect-last-hmac`; use `--expect-records` as a minimum in that case.
+- Ship the log off-host to append-only storage, as described in `docs/production-deployment.md`.
+
+Logs written before chain resume was added start a new `genesis` link at every restart, so a file holding several sessions reports `prev_hmac_mismatch` at each restart point.
 
 The verifier reports all breaks, not just the first. A run with multiple breaks tells you whether the corruption is localized (one bad record) or systemic (many breaks suggesting wrong key, wrong canonicalization, or wrong source).
 

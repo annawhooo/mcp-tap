@@ -126,6 +126,8 @@ def build_verification_metadata(
         "first_sequence": result.first_sequence,
         "last_sequence": result.last_sequence,
         "last_hmac": result.last_hmac,
+        "last_event": getattr(result, "last_event", None),
+        "tail_closed": bool(getattr(result, "tail_closed", False)),
         "break_count": len(result.breaks),
         "breaks": [
             {
@@ -171,6 +173,22 @@ def format_summary_text(metadata: dict) -> str:
             f"{metadata['first_sequence']} -> {metadata['last_sequence']}"
         )
     lines.append(f"Last HMAC:        {metadata['last_hmac']}")
+    if metadata.get("tail_closed"):
+        lines.append("Tail:             closed (final record is server_stopped)")
+    else:
+        lines.append(
+            "Tail:             NOT CLOSED - final record is not a clean "
+            "shutdown."
+        )
+        lines.append(
+            "                  Records may be missing from the end. Compare "
+            "Last HMAC and"
+        )
+        lines.append(
+            "                  the record count with an earlier verification "
+            "(--expect-last-hmac,"
+        )
+        lines.append("                  --expect-records).")
     lines.append("-" * 70)
     lines.append(f"Result:           {metadata['result']}")
     if metadata["break_count"] > 0:

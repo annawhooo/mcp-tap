@@ -40,7 +40,7 @@ class _BlockingBytesSource:
         self._lock = threading.Lock()
         self._eof = False
 
-    def readline(self) -> bytes:
+    def readline(self, size: int = -1) -> bytes:
         with self._lock:
             if self._chunks:
                 return self._chunks.pop(0)
@@ -112,7 +112,9 @@ class TestRelayBufferCap(unittest.TestCase):
         the next chunk. A valid JSON message arriving after the overflow
         should be logged and forwarded normally.
         """
-        big_chunk = b"x" * (MAX_RELAY_BUFFER_BYTES + 1024)
+        # The oversized line ends with a newline: the relay discards an
+        # overflowed line up to its terminator, then resumes.
+        big_chunk = b"x" * (MAX_RELAY_BUFFER_BYTES + 1024) + b"\n"
         valid_json = (b'{"jsonrpc":"2.0","method":"tools/list",'
                       b'"params":{},"id":1}\n')
         source = _BlockingBytesSource([big_chunk, valid_json])
