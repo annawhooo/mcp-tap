@@ -207,6 +207,23 @@ class TestChainResume(_Base):
         r = self.verify(self.entries()[n:])
         self.assertFalse(r.is_valid)
 
+    def test_cut_before_forced_regenesis_is_detected(self):
+        # Attack: append a torn line so the next start begins a fresh
+        # chain, then delete everything before that start.
+        self.session()
+        with open(self.log, "a", encoding="utf-8") as f:
+            f.write('{"timestamp": "2026-\n')
+        n = len(open(self.log, encoding="utf-8").read().splitlines())
+        self.session()
+        tail = [json.loads(l) for l in
+                open(self.log, encoding="utf-8").read().splitlines()[n:]]
+        self.assertEqual(tail[0]["chain_start"], "unreadable_tail")
+        self.assertEqual(tail[0]["prev_hmac"], "genesis")
+        r = self.verify(tail)
+        self.assertIn(chain.BreakKind.HEAD_NOT_ORIGIN, [b.kind for b in r.breaks])
+        found = mcp_detect.bio_001_hmac_chain_integrity(tail, hmac_key=KEY)
+        self.assertEqual(len(found), 1)
+
     def test_torn_tail_is_reported_not_hidden(self):
         self.session()
         with open(self.log, "a", encoding="utf-8") as f:

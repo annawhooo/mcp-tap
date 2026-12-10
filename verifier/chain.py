@@ -35,6 +35,7 @@ class BreakKind(Enum):
     MISSING_PREV_HMAC_FIELD = "missing_prev_hmac_field"
     MALFORMED_RECORD = "malformed_record"
     EMPTY_STREAM = "empty_stream"
+    HEAD_NOT_ORIGIN = "head_not_origin"
     TAIL_ANCHOR_MISMATCH = "tail_anchor_mismatch"
     UNCLOSED_TAIL = "unclosed_tail"
 
@@ -219,7 +220,25 @@ def verify_stream(
             result.last_sequence = seq
 
         result.last_event = entry.get("event")
-        if entry.get("event") == "genesis" and idx > 0 and \
+        # The first record must be the origin of a NEW chain. A session
+        # that started after an unreadable tail also links from the
+        # "genesis" sentinel, so without this check everything before it
+        # could be deleted and the remainder would verify. chain_start is
+        # absent in logs written before the field existed; those are
+        # accepted (the field is covered by the HMAC, so it cannot be
+        # stripped from a newer record).
+        if idx == 0 and entry.get("chain_start") not in (None, "new"):
+            result.breaks.append(ChainBreak(
+                kind=BreakKind.HEAD_NOT_ORIGIN,
+                record_index=0,
+                sequence=entry.get("sequence"),
+                object_name=object_name,
+                expected="new",
+                actual=str(entry.get("chain_start")),
+                detail="first record is a restart, not the start of the "
+                       "log; earlier records are missing",
+            ))
+        if entry.get("event") == "genesis" and \
                 entry.get("chain_start") in UNCLEAN_CHAIN_STARTS:
             result.unclean_resumes.append(
                 (idx, entry.get("sequence"), entry.get("chain_start")))

@@ -317,14 +317,19 @@ def bio_001_hmac_chain_integrity(entries: list[dict],
         # The first record must be the chain's origin. Otherwise deleting
         # records from the START leaves a suffix that recomputes and links
         # cleanly.
-        if entries and entries[0].get("prev_hmac") != "genesis":
+        # A restart after an unreadable tail also links from "genesis", so
+        # the first record must additionally be a NEW chain (chain_start
+        # "new", or absent in logs that predate the field).
+        if entries and (entries[0].get("prev_hmac") != "genesis"
+                        or entries[0].get("chain_start") not in (None, "new")):
             findings.append(Finding(
                 rule_id="BIO-001",
                 rule_set="bio-derived",
                 severity="CRITICAL",
-                description="First record does not start the chain "
-                            "(prev_hmac is not 'genesis'): records are "
-                            "missing from the start of the log.",
+                description="First record does not start a new chain "
+                            f"(prev_hmac={str(entries[0].get('prev_hmac'))[:16]}, "
+                            f"chain_start={entries[0].get('chain_start')}): "
+                            "records are missing from the start of the log.",
                 evidence=[entries[0]],
                 scenario="#1 Telemetry Suppression",
             ))

@@ -129,6 +129,7 @@ The verifier categorizes failures so you can triage:
 | `missing_hmac_field` | Record lacks the `hmac` field. Possibly a malformed or partial write, or wrong file format. |
 | `missing_prev_hmac_field` | Record lacks `prev_hmac` field. Same possibilities as above. |
 | `malformed_record` | Line could not be parsed as JSON. Possibly truncation, encoding corruption, or non-JSONL content in the prefix. |
+| `head_not_origin` | The first record is a restart (`chain_start` is not `new`), so earlier records are missing from the start. |
 | `empty_stream` | The source held no records. An emptied or missing log is reported as FAIL, not PASS. |
 | `tail_anchor_mismatch` | The final hmac or the record count does not match the value passed with `--expect-last-hmac` / `--expect-records`. Records were removed from the end, or the wrong source was read. |
 | `unclosed_tail` | Only with `--require-closed-tail`: the final record is not mcp-tap's `server_stopped` record. |
