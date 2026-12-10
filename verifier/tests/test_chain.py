@@ -66,9 +66,11 @@ def test_clean_chain_100_records_passes(key):
     assert result.records_verified == 100
 
 
-def test_empty_stream_passes_trivially(key):
+def test_empty_stream_is_not_a_pass(key):
+    # An emptied or missing log must not verify as PASS.
     result = verify_stream(iter([]), key)
-    assert result.is_valid
+    assert not result.is_valid
+    assert [b.kind for b in result.breaks] == [BreakKind.EMPTY_STREAM]
     assert result.records_verified == 0
     assert result.first_sequence is None
     assert result.last_sequence is None

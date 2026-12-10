@@ -23,6 +23,8 @@ from typing import Iterator, Optional
 
 
 GENESIS_SENTINEL = "genesis"
+CLEAN_CLOSE_EVENT = "server_stopped"
+UNCLEAN_CHAIN_STARTS = ("resumed_unclosed", "resumed_bad_tail", "unreadable_tail")
 
 
 class BreakKind(Enum):
@@ -32,6 +34,10 @@ class BreakKind(Enum):
     MISSING_HMAC_FIELD = "missing_hmac_field"
     MISSING_PREV_HMAC_FIELD = "missing_prev_hmac_field"
     MALFORMED_RECORD = "malformed_record"
+    EMPTY_STREAM = "empty_stream"
+    HEAD_NOT_ORIGIN = "head_not_origin"
+    TAIL_ANCHOR_MISMATCH = "tail_anchor_mismatch"
+    UNCLOSED_TAIL = "unclosed_tail"
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,19 @@ class VerificationResult:
     last_hmac: Optional[str] = None
     first_sequence: Optional[int] = None
     last_sequence: Optional[int] = None
+    # `event` field of the final record (None for message records).
+    # mcp-tap ends a clean session with a "server_stopped" lifecycle
+    # record, so anything else at the tail means the wrapper was killed
+    # or the log was cut short.
+    last_event: Optional[str] = None
+    # Session starts whose `chain_start` shows the previous session did
+    # not end cleanly ("resumed_unclosed", "resumed_bad_tail",
+    # "unreadable_tail"). Each is (record_index, sequence, chain_start).
+    unclean_resumes: list = field(default_factory=list)
+
+    @property
+    def tail_closed(self) -> bool:
+        return self.last_event == CLEAN_CLOSE_EVENT
 
     @property
     def is_valid(self) -> bool:
@@ -200,6 +219,113 @@ def verify_stream(
         if isinstance(seq, int):
             result.last_sequence = seq
 
+        result.last_event = entry.get("event")
+        # The first record must be the origin of a NEW chain. A session
+        # that started after an unreadable tail also links from the
+        # "genesis" sentinel, so without this check everything before it
+        # could be deleted and the remainder would verify. chain_start is
+        # absent in logs written before the field existed; those are
+        # accepted (the field is covered by the HMAC, so it cannot be
+        # stripped from a newer record).
+        if idx == 0 and entry.get("chain_start") not in (None, "new"):
+            result.breaks.append(ChainBreak(
+                kind=BreakKind.HEAD_NOT_ORIGIN,
+                record_index=0,
+                sequence=entry.get("sequence"),
+                object_name=object_name,
+                expected="new",
+                actual=str(entry.get("chain_start")),
+                detail="first record is a restart, not the start of the "
+                       "log; earlier records are missing",
+            ))
+        if entry.get("event") == "genesis" and \
+                entry.get("chain_start") in UNCLEAN_CHAIN_STARTS:
+            result.unclean_resumes.append(
+                (idx, entry.get("sequence"), entry.get("chain_start")))
         result.records_verified += 1
 
+    # A stream with no records proves nothing. Reporting PASS for an
+    # emptied or missing log would turn "all evidence deleted" into a
+    # clean bill of health.
+    if result.records_verified == 0 and not result.breaks:
+        result.breaks.append(ChainBreak(
+            kind=BreakKind.EMPTY_STREAM,
+            record_index=0,
+            sequence=None,
+            object_name=None,
+            expected=None,
+            actual=None,
+            detail="source contained no records; nothing was verified",
+        ))
+
     return result
+
+
+def apply_tail_checks(
+    result: VerificationResult,
+    *,
+    expect_last_hmac: Optional[str] = None,
+    expect_records: Optional[int] = None,
+    require_closed_tail: bool = False,
+) -> None:
+    """Add breaks for tail truncation that the chain alone cannot show.
+
+    An HMAC chain detects edits, insertions and deletions in the middle,
+    but removing records from the END leaves a shorter chain that is
+    still internally valid. Catching that needs a reference held outside
+    the log: the last hmac and/or record count noted at an earlier time
+    (from a previous verification record, a SIEM, a ticket). These checks
+    compare against such a reference when the caller supplies one.
+
+    expect_records is a minimum: logs only grow, so more records than
+    the earlier count is fine, fewer is truncation.
+    """
+    n = result.records_verified
+    if expect_last_hmac is not None and not hmac.compare_digest(
+        (result.last_hmac or ""), expect_last_hmac.strip().lower()
+    ):
+        result.breaks.append(ChainBreak(
+            kind=BreakKind.TAIL_ANCHOR_MISMATCH,
+            record_index=max(n - 1, 0),
+            sequence=result.last_sequence,
+            object_name=None,
+            expected=expect_last_hmac,
+            actual=result.last_hmac,
+            detail="last record's hmac does not match the expected anchor "
+                   "(log truncated, extended since the anchor was taken, "
+                   "or wrong source)",
+        ))
+    if expect_records is not None and n < expect_records:
+        result.breaks.append(ChainBreak(
+            kind=BreakKind.TAIL_ANCHOR_MISMATCH,
+            record_index=max(n - 1, 0),
+            sequence=result.last_sequence,
+            object_name=None,
+            expected=str(expect_records),
+            actual=str(n),
+            detail="fewer records than the expected minimum (log truncated)",
+        ))
+    if require_closed_tail:
+        for idx, seq, status in result.unclean_resumes:
+            result.breaks.append(ChainBreak(
+                kind=BreakKind.UNCLOSED_TAIL,
+                record_index=idx,
+                sequence=seq,
+                object_name=None,
+                expected="resumed",
+                actual=str(status),
+                detail="a session started after the previous one ended "
+                       "without a clean close; records may have been "
+                       "removed before this restart",
+            ))
+    if require_closed_tail and n > 0 and not result.tail_closed:
+        result.breaks.append(ChainBreak(
+            kind=BreakKind.UNCLOSED_TAIL,
+            record_index=n - 1,
+            sequence=result.last_sequence,
+            object_name=None,
+            expected=CLEAN_CLOSE_EVENT,
+            actual=str(result.last_event),
+            detail="final record is not a clean session close; the wrapper "
+                   "was killed or the tail of the log was removed",
+        ))

@@ -84,18 +84,17 @@ Each line is a JSON object:
 
 ### HMAC Chain
 
-Each entry's HMAC includes the previous entry's HMAC. If any entry is modified, deleted, or inserted, the chain breaks. Verify with:
+Each entry's HMAC includes the previous entry's HMAC. If any entry is modified, deleted, or inserted, the chain breaks. Restarting mcp-tap on an existing log continues the same chain. Verify with the bundled verifier, which recomputes every HMAC with the key:
 
-```python
-import json, hmac, hashlib
-
-with open("audit.jsonl") as f:
-    entries = [json.loads(line) for line in f]
-
-for i in range(1, len(entries)):
-    assert entries[i]["prev_hmac"] == entries[i-1]["hmac"], f"Chain broken at {i}"
-print("Chain intact.")
+```bash
+python -m verifier.verify --local ./audit.jsonl --key-source env
 ```
+
+Checking only that each `prev_hmac` equals the previous `hmac` is not enough: it does not detect edited record content. `mcp_detect.py` BIO-001 does that linkage-only check unless you pass it the key (`--hmac-key-env` or `--hmac-key-file`).
+
+No chain can show records removed from the end of a log. To catch that, keep the `Last HMAC` and record count from an earlier verification somewhere the agent cannot reach, and pass them back with `--expect-last-hmac` / `--expect-records`. See `verifier/README.md`.
+
+The HMAC key is removed from the wrapped server's environment, so a key supplied via `MCP_TAP_HMAC_KEY` is not readable by the server being audited.
 
 ### Sensitive Data Modes
 
@@ -105,6 +104,8 @@ print("Chain intact.")
 | `redact` | Regex-replaces common secret patterns | Development with real credentials |
 | `hash` | SHA-256 hashes of param values | Behavioral analysis without content exposure |
 | `metadata` | Method and timing only, no params | Minimum footprint production monitoring |
+
+The mode also applies to non-JSON lines seen on the wire and to the server command line recorded at startup.
 
 ## Run Detection Rules
 
@@ -128,7 +129,7 @@ mcp-tap adds latency to every message (JSON parse, HMAC compute, file write). A 
 On Linux, a process can read `/proc/self/fd/` to discover its file descriptor topology, potentially detecting the pipe wrapper. On Windows this is harder. Document assumes the agent does not perform process introspection.
 
 ### 4. Regex redaction is non-exhaustive
-The `redact` mode catches common patterns (Bearer tokens, `sk-` prefixed keys, password fields). It will miss: base64-encoded credentials, JWTs, multiline secrets, and credentials in deeply nested JSON. Use `hash` mode for stronger coverage at the cost of readability.
+The `redact` mode replaces the whole value under any secret-looking key name (including nested objects and numbers) and catches common value patterns (Bearer tokens, `sk-` keys, GitHub and Slack tokens, AWS key IDs, JWTs, PEM private keys, `name: value` secrets). It will miss: base64-encoded or otherwise transformed credentials, and secrets with no recognizable name or shape. Use `hash` mode for stronger coverage at the cost of readability.
 
 ### 5. No log rotation
 The JSONL file grows unbounded. For long-running production monitoring, implement external log rotation (logrotate, PowerShell scheduled task) or use the `metadata` sensitivity mode to reduce log volume.

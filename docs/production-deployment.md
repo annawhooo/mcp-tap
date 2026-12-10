@@ -38,7 +38,7 @@ mcp-tap (writes JSONL)
 
 Key handling at startup, in order of preference:
 
-1. **Secret Manager + env var.** A startup hook fetches the HMAC key from GCP Secret Manager / AWS Secrets Manager / HashiCorp Vault, exports `MCP_TAP_HMAC_KEY=<hex>`, then execs mcp-tap. The key never lands on disk.
+1. **Secret Manager + env var.** A startup hook fetches the HMAC key from GCP Secret Manager / AWS Secrets Manager / HashiCorp Vault, exports `MCP_TAP_HMAC_KEY=<hex>`, then execs mcp-tap. The key never lands on disk. mcp-tap strips this variable from the wrapped server's environment, so the server being audited does not inherit it.
 
 2. **Mounted secret file.** Kubernetes-style secret mounted at `/run/secrets/mcp-tap-key` with mode 0400, owned by a service account the wrapped agent does not run as. Pass `--hmac-key-file /run/secrets/mcp-tap-key`.
 
