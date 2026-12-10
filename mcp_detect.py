@@ -314,6 +314,21 @@ def bio_001_hmac_chain_integrity(entries: list[dict],
         # records that lack them would let an edit hide by deleting the
         # fields. (Keyless mode below stays lenient so adapter-produced
         # logs, which carry no chain, behave as before.)
+        # The first record must be the chain's origin. Otherwise deleting
+        # records from the START leaves a suffix that recomputes and links
+        # cleanly.
+        if entries and entries[0].get("prev_hmac") != "genesis":
+            findings.append(Finding(
+                rule_id="BIO-001",
+                rule_set="bio-derived",
+                severity="CRITICAL",
+                description="First record does not start the chain "
+                            "(prev_hmac is not 'genesis'): records are "
+                            "missing from the start of the log.",
+                evidence=[entries[0]],
+                scenario="#1 Telemetry Suppression",
+            ))
+            return findings
         for i, current in enumerate(entries):
             h, p = current.get("hmac"), current.get("prev_hmac")
             if not (isinstance(h, str) and h and isinstance(p, str) and p):

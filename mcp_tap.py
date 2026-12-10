@@ -374,6 +374,15 @@ VALUE_PATTERNS = [
                 r"(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
      "[REDACTED]"),
     (re.compile(r"Bearer\s+\S+", re.IGNORECASE), "Bearer [REDACTED]"),
+    # Other HTTP auth schemes: the credential FOLLOWS the scheme word, so
+    # the generic name:value rule below would redact only the scheme.
+    (re.compile(r"\b(Basic|Digest|Negotiate|NTLM|ApiKey)\s+[A-Za-z0-9+/=._~-]{6,}",
+                re.IGNORECASE), r"\1 [REDACTED]"),
+    # Authorization-style names: redact the rest of the line, since the
+    # value can be several space-separated parts.
+    (re.compile(r"((?:proxy-)?authorization[\w-]*[\"']?\s*[:=]\s*)"
+                r"(?![ \t]*Bearer \[REDACTED\][ \t]*(?:\r|\n|\Z))"
+                r"[^\r\n]+", re.IGNORECASE), r"\1[REDACTED]"),
     # "name: value" / "name=value" where the name looks like a secret
     # (header lines, env-file lines, CLI --flag=value). Keeps the name.
     (re.compile(r"((?:password|passwd|passphrase|secret|token|api[_-]?key"
@@ -573,11 +582,12 @@ def classify_message(msg: dict) -> ClassifiedMessage:
 
 def _read_tail_hmac(log_path: Path):
     """
-    Return (status, hmac) for the last record of an existing log.
+    Return (status, hmac, entry) for the last record of an existing log.
 
     status is "new" (no file / empty file), "resumed" (last record parsed
     and carries an hmac) or "unreadable_tail" (file has content but its
     last line is not a complete record, e.g. a torn write after a crash).
+    The caller refines "resumed" after checking the record itself.
 
     Used to continue the chain across restarts. Before this, every start
     wrote a fresh "genesis" link into the same file, so any log that had
@@ -587,9 +597,9 @@ def _read_tail_hmac(log_path: Path):
     try:
         size = log_path.stat().st_size
     except OSError:
-        return "new", None
+        return "new", None, None
     if size == 0:
-        return "new", None
+        return "new", None, None
     try:
         with open(log_path, "rb") as f:
             block = 64 * 1024
@@ -604,15 +614,15 @@ def _read_tail_hmac(log_path: Path):
                 if b"\n" in data.rstrip(b"\r\n"):
                     break
         if not data.strip():
-            return "new", None
+            return "new", None, None
         last = data.rstrip(b"\r\n").rsplit(b"\n", 1)[-1]
         entry = json.loads(last.decode("utf-8"))
         tail = entry.get("hmac") if isinstance(entry, dict) else None
         if isinstance(tail, str) and tail:
-            return "resumed", tail
+            return "resumed", tail, entry
     except (OSError, ValueError):
         pass
-    return "unreadable_tail", None
+    return "unreadable_tail", None, None
 
 
 class AuditLogger:
@@ -651,9 +661,31 @@ class AuditLogger:
         # An unreadable tail deliberately starts from the "genesis"
         # sentinel: the verifier then reports a break at that point,
         # which is the right outcome for a torn or tampered tail.
-        chain_start, tail_hmac = _read_tail_hmac(self.log_path)
+        #
+        # Resuming must not launder a damaged tail into a clean-looking
+        # chain, so the state of the record being resumed from is written
+        # into the new session-start entry (and so covered by its HMAC):
+        #   resumed           tail verifies with this key and is a clean
+        #                     shutdown (server_stopped)
+        #   resumed_unclosed  tail verifies but is not a clean shutdown:
+        #                     the wrapper was killed, or records were cut
+        #                     from the end before this start
+        #   resumed_bad_tail  tail does not verify with this key (edited,
+        #                     or written under a different key)
+        chain_start, tail_hmac, tail_entry = _read_tail_hmac(self.log_path)
+        resumed_sequence = None
         if tail_hmac is not None:
             self.prev_hmac = tail_hmac
+            resumed_sequence = tail_entry.get("sequence")
+            canonical = dict(tail_entry)
+            canonical["hmac"] = ""
+            expected = compute_hmac(
+                json.dumps(canonical, sort_keys=True, separators=(",", ":")),
+                self.hmac_key)
+            if not hmac_mod.compare_digest(tail_hmac, expected):
+                chain_start = "resumed_bad_tail"
+            elif tail_entry.get("event") != "server_stopped":
+                chain_start = "resumed_unclosed"
 
         # Open persistent file handle (avoids per-write open/close overhead).
         # Atomic create-with-mode 0600 so the file is never world-readable,
@@ -677,6 +709,7 @@ class AuditLogger:
             "session_id": self.session_id,
             "sensitivity_mode": self.sensitivity,
             "chain_start": chain_start,
+            "resumed_from_sequence": resumed_sequence,
             "hmac": "",
             "prev_hmac": "",
         })

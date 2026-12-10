@@ -24,6 +24,7 @@ from typing import Iterator, Optional
 
 GENESIS_SENTINEL = "genesis"
 CLEAN_CLOSE_EVENT = "server_stopped"
+UNCLEAN_CHAIN_STARTS = ("resumed_unclosed", "resumed_bad_tail", "unreadable_tail")
 
 
 class BreakKind(Enum):
@@ -63,6 +64,10 @@ class VerificationResult:
     # record, so anything else at the tail means the wrapper was killed
     # or the log was cut short.
     last_event: Optional[str] = None
+    # Session starts whose `chain_start` shows the previous session did
+    # not end cleanly ("resumed_unclosed", "resumed_bad_tail",
+    # "unreadable_tail"). Each is (record_index, sequence, chain_start).
+    unclean_resumes: list = field(default_factory=list)
 
     @property
     def tail_closed(self) -> bool:
@@ -214,6 +219,10 @@ def verify_stream(
             result.last_sequence = seq
 
         result.last_event = entry.get("event")
+        if entry.get("event") == "genesis" and idx > 0 and \
+                entry.get("chain_start") in UNCLEAN_CHAIN_STARTS:
+            result.unclean_resumes.append(
+                (idx, entry.get("sequence"), entry.get("chain_start")))
         result.records_verified += 1
 
     # A stream with no records proves nothing. Reporting PASS for an
@@ -277,6 +286,19 @@ def apply_tail_checks(
             actual=str(n),
             detail="fewer records than the expected minimum (log truncated)",
         ))
+    if require_closed_tail:
+        for idx, seq, status in result.unclean_resumes:
+            result.breaks.append(ChainBreak(
+                kind=BreakKind.UNCLOSED_TAIL,
+                record_index=idx,
+                sequence=seq,
+                object_name=None,
+                expected="resumed",
+                actual=str(status),
+                detail="a session started after the previous one ended "
+                       "without a clean close; records may have been "
+                       "removed before this restart",
+            ))
     if require_closed_tail and n > 0 and not result.tail_closed:
         result.breaks.append(ChainBreak(
             kind=BreakKind.UNCLOSED_TAIL,

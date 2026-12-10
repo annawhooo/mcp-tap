@@ -139,6 +139,7 @@ The chain detects edits, insertions and deletions in the middle of a log. It can
 
 - The summary prints `Tail: closed` only when the final record is a clean shutdown. `NOT CLOSED` means the wrapper was killed or the tail is gone. `--require-closed-tail` turns that into a FAIL.
 - `--expect-last-hmac HEX` and `--expect-records N` compare against values from an earlier verification (`Last HMAC` and `Records verified`). Store those outside the agent's reach. A log that has legitimately grown since will not match `--expect-last-hmac`; use `--expect-records` as a minimum in that case.
+- Each session-start record carries `chain_start`. `resumed` means the previous session ended with a clean shutdown. `resumed_unclosed` or `resumed_bad_tail` means it did not, and the summary prints a restart warning; `--require-closed-tail` turns those into FAIL too. A cut made exactly at an earlier clean shutdown is still invisible without an anchor.
 - Ship the log off-host to append-only storage, as described in `docs/production-deployment.md`.
 
 Logs written before chain resume was added start a new `genesis` link at every restart, so a file holding several sessions reports `prev_hmac_mismatch` at each restart point.

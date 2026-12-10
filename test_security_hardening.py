@@ -119,6 +119,15 @@ class TestBio001WithKey(_Base):
             self.assertEqual(len(mcp_detect.bio_001_hmac_chain_integrity(
                 partial, hmac_key=KEY)), 1)
 
+    def test_missing_head_detected_with_key(self):
+        self.session()
+        self.session()
+        second = self.entries()[len(self.entries()) // 2:]
+        self.assertEqual(second[0]["event"], "genesis")
+        found = mcp_detect.bio_001_hmac_chain_integrity(second, hmac_key=KEY)
+        self.assertEqual(len(found), 1)
+        self.assertIn("start of the log", found[0].description)
+
     def test_clean_log_with_key_has_no_finding(self):
         self.session()
         self.assertEqual(
@@ -166,6 +175,30 @@ class TestChainResume(_Base):
         self.assertEqual(mcp_detect.bio_001_hmac_chain_integrity(self.entries()), [])
         starts = [e for e in self.entries() if e.get("event") == "genesis"]
         self.assertEqual([e["chain_start"] for e in starts], ["new", "resumed"])
+
+    def test_resume_after_cut_tail_is_flagged(self):
+        self.session(n=5)
+        lines = open(self.log, encoding="utf-8").read().splitlines(True)
+        with open(self.log, "w", encoding="utf-8", newline="") as f:
+            f.writelines(lines[:-3])            # cut the tail, then restart
+        self.session()
+        starts = [e for e in self.entries() if e.get("event") == "genesis"]
+        self.assertEqual(starts[1]["chain_start"], "resumed_unclosed")
+        r = self.verify()
+        self.assertTrue(r.is_valid)             # chain links; warning only
+        self.assertEqual(len(r.unclean_resumes), 1)
+        chain.apply_tail_checks(r, require_closed_tail=True)
+        self.assertIn(chain.BreakKind.UNCLOSED_TAIL, [b.kind for b in r.breaks])
+
+    def test_resume_from_forged_tail_is_flagged(self):
+        self.session()
+        with open(self.log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"event": "server_stopped", "sequence": 99,
+                                "hmac": "ab" * 32, "prev_hmac": "cd" * 32}) + "\n")
+        self.session()
+        starts = [e for e in self.entries() if e.get("event") == "genesis"]
+        self.assertEqual(starts[1]["chain_start"], "resumed_bad_tail")
+        self.assertFalse(self.verify().is_valid)
 
     def test_removing_first_session_breaks_chain(self):
         self.session()
@@ -216,6 +249,15 @@ class TestSensitivity(_Base):
         for leaked in ("hunter2", "bob", "12345678", "abcd1234secret",
                        "eyJhbGci", "AKIAIOSFODNN7EXAMPLE"):
             self.assertNotIn(leaked, out)
+        for text, leaked in (
+            ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpw"),
+            ("authorization=Digest username=u, response=6629fae49393", "6629fae"),
+            ("Proxy-Authorization: Custom part1 part2secret", "part2secret"),
+            ("curl -u x -H 'X: y' Basic QWxhZGRpbjpvcGVu", "QWxhZGRpbjpvcGVu"),
+        ):
+            self.assertNotIn(leaked, mcp_tap._redact_str(text), text)
+        self.assertEqual(mcp_tap._redact_str("Authorization: Bearer abc.def"),
+                         "Authorization: Bearer [REDACTED]")
         # Non-secret content survives.
         self.assertIn("/data/passenger_list.txt", out)
         self.assertIn("X-Api-Key", out)

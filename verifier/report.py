@@ -128,6 +128,10 @@ def build_verification_metadata(
         "last_hmac": result.last_hmac,
         "last_event": getattr(result, "last_event", None),
         "tail_closed": bool(getattr(result, "tail_closed", False)),
+        "unclean_resumes": [
+            {"record_index": i, "sequence": s, "chain_start": c}
+            for i, s, c in getattr(result, "unclean_resumes", [])
+        ],
         "break_count": len(result.breaks),
         "breaks": [
             {
@@ -189,6 +193,11 @@ def format_summary_text(metadata: dict) -> str:
             "(--expect-last-hmac,"
         )
         lines.append("                  --expect-records).")
+    for r in metadata.get("unclean_resumes", []):
+        lines.append(
+            f"Restart warning:  record {r['record_index']} started a session "
+            f"after an unclean end ({r['chain_start']})."
+        )
     lines.append("-" * 70)
     lines.append(f"Result:           {metadata['result']}")
     if metadata["break_count"] > 0:
